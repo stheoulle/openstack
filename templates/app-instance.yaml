@@ -1,0 +1,40 @@
+heat_template_version: 2016-04-08
+description: Nested template for one app instance (port + server)
+
+parameters:
+  image_id:
+    type: string
+  flavor:
+    type: string
+  network_id:
+    type: string
+  subnet_id:
+    type: string
+
+resources:
+  port:
+    type: OS::Neutron::Port
+    properties:
+      network_id: { get_param: network_id }
+      fixed_ips:
+        - subnet_id: { get_param: subnet_id }
+
+  server:
+    type: OS::Nova::Server
+    properties:
+      image: { get_param: image_id }
+      flavor: { get_param: flavor }
+      networks:
+        - port: { get_resource: port }
+      user_data: |
+        #!/bin/bash
+        apt-get update
+        apt-get install -y apache2
+        systemctl enable --now apache2
+        echo "App server" > /var/www/html/index.html
+
+outputs:
+  server_ip:
+    value: { get_attr: [port, fixed_ips, 0, ip_address] }
+  server_id:
+    value: { get_resource: server }

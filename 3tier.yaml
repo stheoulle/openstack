@@ -1,0 +1,178 @@
+heat_template_version: 2016-04-08
+description: Simple 3-tier example (2 web servers + Octavia load balancer)
+
+parameters:
+  image_id:
+    type: string
+    description: Image name or ID for web servers
+  flavor:
+    type: string
+    description: Flavor name or ID for web servers
+  network_id:
+    type: string
+    description: Neutron network ID where server ports will be created
+  subnet_id:
+    type: string
+    description: Subnet ID for the LB VIP and server fixed IPs
+
+resources:
+  # Neutron ports for deterministic fixed IPs on the servers
+  port_web1:
+    type: OS::Neutron::Port
+    properties:
+      network_id: { get_param: network_id }
+      fixed_ips:
+        - subnet_id: { get_param: subnet_id }
+
+  port_web2:
+    type: OS::Neutron::Port
+    properties:
+      network_id: { get_param: network_id }
+      fixed_ips:
+        - subnet_id: { get_param: subnet_id }
+
+  # Web Servers (multiple for LB)
+  web_server1:
+    type: OS::Nova::Server
+    properties:
+      name: web1
+      image: { get_param: image_id }
+      flavor: { get_param: flavor }
+      networks:
+        - port: { get_resource: port_web1 }
+
+  web_server2:
+    type: OS::Nova::Server
+    properties:
+      name: web2
+      image: { get_param: image_id }
+      flavor: { get_param: flavor }
+      networks:
+        - port: { get_resource: port_web2 }
+
+  # Load Balancer
+  web_lb:
+    type: OS::Octavia::LoadBalancer
+    properties:
+      name: web-lb
+      vip_subnet: { get_param: subnet_id }
+
+  web_listener:
+    type: OS::Octavia::Listener
+    properties:
+      name: web-listener
+      loadbalancer: { get_resource: web_lb }
+      protocol: HTTP
+      protocol_port: 80
+
+  web_pool:
+    type: OS::Octavia::Pool
+    properties:
+      name: web-pool
+      listener: { get_resource: web_listener }
+      protocol: HTTP
+      lb_algorithm: ROUND_ROBIN
+
+  # Add web servers to pool using their port fixed IPs
+  web_member1:
+    type: OS::Octavia::PoolMember
+    properties:
+      pool: { get_resource: web_pool }
+      address: { get_attr: [ port_web1, fixed_ips, 0, ip_address ] }
+      protocol_port: 80
+      subnet: { get_param: subnet_id }
+
+  web_member2:
+    type: OS::Octavia::PoolMember
+    properties:
+      pool: { get_resource: web_pool }
+      address: { get_attr: [ port_web2, fixed_ips, 0, ip_address ] }
+      protocol_port: 80
+      subnet: { get_param: subnet_id }
+
+  # Application tier: ports + app servers
+  port_app1:
+    type: OS::Neutron::Port
+    properties:
+      network_id: { get_param: network_id }
+      fixed_ips:
+        - subnet_id: { get_param: subnet_id }
+
+  port_app2:
+    type: OS::Neutron::Port
+    properties:
+      network_id: { get_param: network_id }
+      fixed_ips:
+        - subnet_id: { get_param: subnet_id }
+
+  app_server1:
+    type: OS::Nova::Server
+    properties:
+      name: app1
+      image: { get_param: image_id }
+      flavor: { get_param: flavor }
+      networks:
+        - port: { get_resource: port_app1 }
+      user_data: |
+        #!/bin/bash
+        apt-get update
+        apt-get install -y apache2
+        systemctl enable --now apache2
+        echo "App server 1" > /var/www/html/index.html
+
+  app_server2:
+    type: OS::Nova::Server
+    properties:
+      name: app2
+      image: { get_param: image_id }
+      flavor: { get_param: flavor }
+      networks:
+        - port: { get_resource: port_app2 }
+      user_data: |
+        #!/bin/bash
+        apt-get update
+        apt-get install -y apache2
+        systemctl enable --now apache2
+        echo "App server 2" > /var/www/html/index.html
+
+  # Database tier: single DB server with its own port
+  port_db:
+    type: OS::Neutron::Port
+    properties:
+      network_id: { get_param: network_id }
+      fixed_ips:
+        - subnet_id: { get_param: subnet_id }
+
+  db_server:
+    type: OS::Nova::Server
+    properties:
+      name: db1
+      image: { get_param: image_id }
+      flavor: { get_param: flavor }
+      networks:
+        - port: { get_resource: port_db }
+      user_data: |
+        #!/bin/bash
+        apt-get update
+        DEBIAN_FRONTEND=noninteractive apt-get install -y mariadb-server
+        systemctl enable --now mariadb
+        # Bind to all interfaces (for testing only — lock down in production)
+        sed -i "s/^bind-address.*/bind-address = 0.0.0.0/" /etc/mysql/mariadb.conf.d/50-server.cnf || true
+        systemctl restart mariadb || true
+
+outputs:
+  web_lb_vip:
+    description: VIP address of the web load balancer
+    value: { get_attr: [ web_lb, vip_address ] }
+
+  db_ip:
+    description: IP address of the database server (port_db)
+    value: { get_attr: [ port_db, fixed_ips, 0, ip_address ] }
+
+  app1_ip:
+    description: IP address of app server 1
+    value: { get_attr: [ port_app1, fixed_ips, 0, ip_address ] }
+
+  app2_ip:
+    description: IP address of app server 2
+    value: { get_attr: [ port_app2, fixed_ips, 0, ip_address ] }

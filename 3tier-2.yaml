@@ -1,0 +1,202 @@
+heat_template_version: 2016-04-08
+description: 3-tier example with Heat AutoScalingGroup for the application tier
+
+parameters:
+  image_id:
+    type: string
+    description: Image name or ID for servers
+  flavor:
+    type: string
+    description: Flavor name or ID for servers
+  network_id:
+    type: string
+    description: Neutron network ID where server ports will be created
+  subnet_id:
+    type: string
+    description: Subnet ID for the LB VIP and server fixed IPs
+  app_min_size:
+    type: number
+    default: 1
+    description: Minimum number of application servers in the autoscaling group
+  app_max_size:
+    type: number
+    default: 5
+    description: Maximum number of application servers in the autoscaling group
+  app_desired_capacity:
+    type: number
+    default: 2
+    description: Desired number of application servers in the autoscaling group
+
+resources:
+
+  # Neutron ports for deterministic fixed IPs on the web servers
+  port_web1:
+    type: OS::Neutron::Port
+    properties:
+      network_id: { get_param: network_id }
+      fixed_ips:
+        - subnet_id: { get_param: subnet_id }
+
+  port_web2:
+    type: OS::Neutron::Port
+    properties:
+      network_id: { get_param: network_id }
+      fixed_ips:
+        - subnet_id: { get_param: subnet_id }
+
+  # Web Servers (static, used by LB)
+  web_server1:
+    type: OS::Nova::Server
+    properties:
+      name: web1
+      image: { get_param: image_id }
+      flavor: { get_param: flavor }
+      networks:
+        - port: { get_resource: port_web1 }
+
+  web_server2:
+    type: OS::Nova::Server
+    properties:
+      name: web2
+      image: { get_param: image_id }
+      flavor: { get_param: flavor }
+      networks:
+        - port: { get_resource: port_web2 }
+
+  # Simple fallback load balancing using a dedicated HAProxy server (no Octavia)
+
+  # Fallback HAProxy server when Octavia is not available
+  port_haproxy:
+    type: OS::Neutron::Port
+    properties:
+      network_id: { get_param: network_id }
+      fixed_ips:
+        - subnet_id: { get_param: subnet_id }
+
+  haproxy_server:
+    type: OS::Nova::Server
+    properties:
+      name: haproxy
+      image: { get_param: image_id }
+      flavor: { get_param: flavor }
+      networks:
+        - port: { get_resource: port_haproxy }
+      user_data:
+        str_replace:
+          template: |
+            #!/bin/bash
+            apt-get update
+            DEBIAN_FRONTEND=noninteractive apt-get install -y haproxy
+            cat > /etc/haproxy/haproxy.cfg <<'EOF'
+            global
+                log /dev/log    local0
+                log /dev/log    local1 notice
+                chroot /var/lib/haproxy
+                stats socket /run/haproxy/admin.sock mode 660 level admin expose-fd listeners
+                stats timeout 30s
+                user haproxy
+                group haproxy
+                daemon
+
+            defaults
+                log     global
+                mode    http
+                option  httplog
+                option  dontlognull
+                timeout connect 5000
+                timeout client  50000
+                timeout server  50000
+
+            frontend http_front
+                bind *:80
+                default_backend http_back
+
+            backend http_back
+                balance roundrobin
+                server web1 %WEB1%:80 check
+                server web2 %WEB2%:80 check
+            EOF
+
+            systemctl enable --now haproxy || true
+          params:
+            "%WEB1%": { get_attr: [ port_web1, fixed_ips, 0, ip_address ] }
+            "%WEB2%": { get_attr: [ port_web2, fixed_ips, 0, ip_address ] }
+
+  # Application tier: replace fixed app servers with an AutoScalingGroup
+  app_scaling_group:
+    type: OS::Heat::AutoScalingGroup
+    properties:
+      min_size: { get_param: app_min_size }
+      max_size: { get_param: app_max_size }
+      desired_capacity: { get_param: app_desired_capacity }
+      resource:
+        type: OS::Nova::Server
+        properties:
+          image: { get_param: image_id }
+          flavor: { get_param: flavor }
+          networks:
+            - network: { get_param: network_id }
+          user_data: |
+            #!/bin/bash
+            apt-get update
+            apt-get install -y apache2
+            systemctl enable --now apache2
+            echo "App server" > /var/www/html/index.html
+
+  # Optional scaling policies (manual or hookable by alarms)
+  app_scale_up:
+    type: OS::Heat::ScalingPolicy
+    properties:
+      auto_scaling_group_id: { get_resource: app_scaling_group }
+      adjustment_type: change_in_capacity
+      scaling_adjustment: 1
+      cooldown: 60
+
+  app_scale_down:
+    type: OS::Heat::ScalingPolicy
+    properties:
+      auto_scaling_group_id: { get_resource: app_scaling_group }
+      adjustment_type: change_in_capacity
+      scaling_adjustment: -1
+      cooldown: 60
+
+  # Database tier: single DB server with its own port (unchanged)
+  port_db:
+    type: OS::Neutron::Port
+    properties:
+      network_id: { get_param: network_id }
+      fixed_ips:
+        - subnet_id: { get_param: subnet_id }
+
+  db_server:
+    type: OS::Nova::Server
+    properties:
+      name: db1
+      image: { get_param: image_id }
+      flavor: { get_param: flavor }
+      networks:
+        - port: { get_resource: port_db }
+      user_data: |
+        #!/bin/bash
+        apt-get update
+        DEBIAN_FRONTEND=noninteractive apt-get install -y mariadb-server
+        systemctl enable --now mariadb
+        sed -i "s/^bind-address.*/bind-address = 0.0.0.0/" /etc/mysql/mariadb.conf.d/50-server.cnf || true
+        systemctl restart mariadb || true
+
+outputs:
+  haproxy_ip:
+    description: IP address of the haproxy fallback server (when Octavia is not used)
+    value: { get_attr: [ port_haproxy, fixed_ips, 0, ip_address ] }
+
+  db_ip:
+    description: IP address of the database server (port_db)
+    value: { get_attr: [ port_db, fixed_ips, 0, ip_address ] }
+
+  app_group_current_size:
+    description: Current size of the application AutoScalingGroup (may be updated after stack operations)
+    value: { get_attr: [ app_scaling_group, current_size ] }
+
+  app_group_members:
+    description: List of member resource names in the app autoscaling group
+    value: { get_attr: [ app_scaling_group, members ] }

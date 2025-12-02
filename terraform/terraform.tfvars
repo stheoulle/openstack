@@ -1,0 +1,5 @@
+image_id            = "8278fc6d-ac94-4a38-b73f-b76d73789cdb"
+flavor              = "46d5f7f8-eb0e-4fe6-8c96-b7491808a55f"
+network_id          = "c06ac296-7d58-4493-967f-808c64fb05cc"
+subnet_id           = "8df39c3b-f602-474b-b4a0-1792e812b60b"
+floating_network_id = "public"
